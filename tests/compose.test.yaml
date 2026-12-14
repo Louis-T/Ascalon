@@ -1,0 +1,8 @@
+# Settings that make the tests fast. Used on top of compose.yaml.
+services:
+  ascalon:
+    environment:
+      ASCALON_WRITE_TIMEOUT: "10"
+      ASCALON_BATCH_MAX_WAIT: "0.2"
+      ASCALON_MAINTENANCE_INTERVAL: "5"
+      ASCALON_SHUTDOWN_TIMEOUT: "20"

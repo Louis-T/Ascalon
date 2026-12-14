@@ -1,0 +1,443 @@
+"""Builds the indexes people ask for, and keeps tables in good shape.
+
+Requests are kept in the registry, jobs only in memory. After a restart, comparing
+the requests with what Lance has recreates the work that was lost.
+"""
+
+import asyncio
+import datetime as dt
+import logging
+import time
+import uuid
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Literal, cast
+
+from lancedb.index import Bitmap, BTree, HnswSq, IvfFlat, IvfPq, IvfRq, LabelList
+from lancedb.table import AsyncTable
+from pydantic import BaseModel, Field
+
+from ascalon import metrics
+from ascalon.config import Settings
+from ascalon.errors import AscalonError, translate
+from ascalon.schema import (
+    DEFAULT_METRIC,
+    VECTOR_INDEXES,
+    IndexBody,
+    check_index,
+    is_vector,
+    quote,
+)
+from ascalon.store import IndexRequest, Store, TableMeta, column_not_found
+
+log = logging.getLogger(__name__)
+
+AUTOMATIC = "ivf_pq"
+RETRAIN_GROWTH = 4
+JOBS_KEPT = 1000
+MANY_SMALL_FILES = 20
+
+_CONFIGS: dict[str, Any] = {
+    "btree": BTree,
+    "bitmap": Bitmap,
+    "label_list": LabelList,
+    "ivf_pq": IvfPq,
+    "ivf_flat": IvfFlat,
+    "ivf_rq": IvfRq,
+    "ivf_hnsw_sq": HnswSq,
+}
+
+
+@dataclass
+class ColumnState:
+    column: str
+    is_vector: bool
+    rows: int  # with a value in this column
+    request: IndexRequest | None
+    built_type: str | None
+    unindexed: int
+
+
+def decide(state: ColumnState, settings: Settings) -> Literal["build", "refresh", "nothing"]:
+    request = state.request
+    if request and request.type == "none":
+        return "nothing"
+    if request is None and state.built_type is None:
+        large = state.is_vector and state.rows >= settings.auto_index_rows
+        return "build" if large else "nothing"
+    if state.is_vector and state.rows == 0:
+        return "nothing"
+    if request:
+        trained = request.trained_rows
+        if state.built_type != request.type or trained is None:
+            return "build"
+        if state.is_vector and state.rows >= RETRAIN_GROWTH * trained:
+            return "build"
+    return "refresh" if state.unindexed >= settings.unindexed_rows_limit else "nothing"
+
+
+def needs_cleaning(rows: int, deleted: int, small_files: int, unindexed: int, limit: int) -> bool:
+    """Whether an optimize is worth it: many small files, or a tenth of the rows deleted."""
+    return small_files >= MANY_SMALL_FILES or deleted * 10 > rows + deleted or unindexed > limit
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+class Job(BaseModel):
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex)
+    table: str
+    kind: Literal["index", "optimize"]
+    column: str | None = None
+    keep_seconds: float | None = None  # age of the versions an optimize keeps, if not the default
+    status: Literal["queued", "running", "done", "failed"] = "queued"
+    error: str | None = None
+    result: dict[str, int] | None = None
+    created_at: dt.datetime = Field(default_factory=_now)
+    started_at: dt.datetime | None = None
+    finished_at: dt.datetime | None = None
+
+
+class Indexer:
+    def __init__(self, store: Store, settings: Settings) -> None:
+        self.store = store
+        self.settings = settings
+        self._jobs: dict[str, Job] = {}
+        self._queue: asyncio.Queue[Job] = asyncio.Queue()
+        self._failures: dict[tuple[str, str], str] = {}
+        self._commits: Counter[str] = Counter()
+        self._checked: set[str] = set()  # tables without changes since their last check
+        self._tasks = [asyncio.create_task(self._work())]
+        store.on_drop.append(self._forget)
+
+    def start_maintenance(self) -> None:
+        self._tasks.append(asyncio.create_task(self._maintain()))
+
+    async def close(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def wait_idle(self) -> None:
+        await self._queue.join()
+
+    def on_commit(self, table: str) -> None:
+        self._commits[table] += 1
+        self._checked.discard(table)
+
+    async def request(self, table: str, column: str, body: IndexBody) -> Job:
+        """Record the wish for an index and queue its build."""
+        meta = await self.store.meta(table)
+        schema = await (await self.store.table(table)).schema()
+        if column not in schema.names:
+            raise column_not_found(table, column)
+        try:
+            check_index(column, body.type, schema.field(column).type, meta.key)
+        except ValueError as exc:
+            raise AscalonError(422, "invalid_request", str(exc)) from None
+        await self._record(table, column, IndexRequest(type=body.type, params=body.params))
+        return self._enqueue(table, "index", column)
+
+    async def remove(self, table: str, column: str) -> None:
+        async def run(handle: AsyncTable) -> None:
+            schema = await handle.schema()
+            meta = await self.store.meta(table)
+            if column not in schema.names:
+                raise column_not_found(table, column)
+            if column == meta.key:
+                raise AscalonError(422, "key_required", "the index of the key cannot be removed")
+            request = meta.indexes.get(column)
+            names = [i.name for i in await handle.list_indices() if i.columns == [column]]
+            # A vector keeps a trace, or it would be indexed automatically, now or later.
+            off = IndexRequest(type="none") if is_vector(schema.field(column).type) else None
+            if not names and request == off:
+                raise AscalonError(404, "index_not_found", f"column '{column}' has no index")
+            await self._record(table, column, off)
+            for name in names:
+                await handle.drop_index(name)
+            self._failures.pop((table, column), None)
+
+        await self.store.mutate(table, run, self.settings.write_timeout)
+
+    async def optimize(self, table: str, keep_seconds: float | None = None) -> Job:
+        await self.store.table(table)
+        return self._enqueue(table, "optimize", None, keep_seconds)
+
+    async def maintenance(self, table: str) -> dict[str, Any]:
+        """What an optimize would clean, and how the last one went."""
+        jobs = [job for job in self._jobs.values() if (job.table, job.kind) == (table, "optimize")]
+        return await self.condition(table) | {"last_optimize": jobs[-1] if jobs else None}
+
+    async def versions(self, table: str) -> int:
+        """How many versions are kept. Slow on a busy table: it reads one file for each."""
+        return len(await (await self.store.table(table)).list_versions())
+
+    async def condition(self, table: str) -> dict[str, Any]:
+        """The part of the maintenance report that is cheap on any table."""
+        handle = await self.store.table(table)
+        # LanceDB declares a class here but returns a dictionary.
+        stats = cast(dict[str, Any], await handle.stats())
+        files = stats["fragment_stats"]
+        small, deleted = files["num_small_fragments"], stats["num_deleted_rows"] or 0
+        unindexed = sum(index.num_unindexed_rows or 0 for index in await handle.list_indices())
+        limit = self.settings.unindexed_rows_limit
+        return {
+            "bytes": stats["total_bytes"],
+            "files": files["num_fragments"],
+            "small_files": small,
+            "deleted_rows": deleted,
+            "unindexed_rows": unindexed,
+            "needs_cleaning": needs_cleaning(stats["num_rows"], deleted, small, unindexed, limit),
+        }
+
+    def jobs(self) -> list[Job]:
+        return list(self._jobs.values())
+
+    def job(self, id: str) -> Job:
+        if id not in self._jobs:
+            raise AscalonError(404, "job_not_found", f"no job '{id}'; jobs are lost on restart")
+        return self._jobs[id]
+
+    async def status(self, table: str) -> dict[str, dict[str, Any]]:
+        """The indexes of a table by column, whether requested, built or both."""
+        requests = (await self.store.meta(table)).indexes
+        built = await self._built(await self.store.table(table))
+        active = {j.column: j.status for j in self._active() if j.table == table}
+        found = {}
+        for column in [*requests, *(built.keys() - requests.keys())]:
+            request = requests.get(column)
+            if request and request.type == "none":
+                continue
+            type_, unindexed = built.get(column, (None, None))
+            error = self._failures.get((table, column))
+            as_requested = type_ is not None and (
+                request is None or (request.type == type_ and request.trained_rows is not None)
+            )
+            if active.get(column) == "running":
+                state = "building"
+            elif active.get(column) == "queued":
+                state = "pending"
+            elif error:
+                state = "failed"
+            else:
+                state = "ready" if as_requested else "pending"
+            found[column] = {
+                "type": request.type if request else type_,
+                "params": request.params if request else {},
+                "state": state,
+                "unindexed_rows": unindexed,
+                "error": error,
+            }
+        return found
+
+    async def reconcile(self) -> None:
+        """Queue the work needed by every table that changed since the last call."""
+        for table in await self.store.names():
+            if table not in self._checked:
+                try:
+                    await self.reconcile_table(table)
+                except Exception as exc:
+                    error = translate(exc)
+                    if error.code != "table_not_found":
+                        log.warning("cannot check table '%s': %s", table, error)
+
+    async def reconcile_table(self, table: str) -> None:
+        self._checked.add(table)  # before reading: a commit from now on undoes it
+        try:
+            refresh = self._commits[table] >= self.settings.compact_after_commits
+            for state in await self._states(table):
+                if (table, state.column) in self._failures:
+                    continue
+                action = decide(state, self.settings)
+                if action == "build":
+                    if state.request is None:
+                        await self._record_automatic(table, state.column)
+                    self._enqueue(table, "index", state.column)
+                refresh |= action == "refresh"
+            if refresh:
+                self._enqueue(table, "optimize", None)
+        except BaseException:
+            self._checked.discard(table)
+            raise
+
+    async def _maintain(self) -> None:
+        if self.settings.prewarm:
+            await self._prewarm_all()
+        while True:
+            try:
+                await self.reconcile()
+            except Exception as exc:
+                log.warning("maintenance: %s", translate(exc))
+            await asyncio.sleep(self.settings.maintenance_interval)
+
+    def _active(self) -> list[Job]:
+        return [job for job in self._jobs.values() if job.status in ("queued", "running")]
+
+    def _enqueue(
+        self,
+        table: str,
+        kind: Literal["index", "optimize"],
+        column: str | None,
+        keep_seconds: float | None = None,
+    ) -> Job:
+        wanted = (table, kind, column, keep_seconds)
+        for job in self._active():
+            same = (job.table, job.kind, job.column, job.keep_seconds) == wanted
+            if same and job.status == "queued":
+                return job
+        job = Job(table=table, kind=kind, column=column, keep_seconds=keep_seconds)
+        self._jobs[job.id] = job
+        finished = [j.id for j in self._jobs.values() if j.status in ("done", "failed")]
+        for old in finished[: max(0, len(self._jobs) - JOBS_KEPT)]:
+            del self._jobs[old]
+        if column:
+            self._failures.pop((table, column), None)
+        self._queue.put_nowait(job)
+        return job
+
+    async def _work(self) -> None:
+        while True:
+            job = await self._queue.get()
+            job.status, job.started_at = "running", _now()
+            start = time.perf_counter()
+            try:
+                if job.column is not None:
+                    await self._build(job.table, job.column)
+                else:
+                    job.result = await self._optimize(job.table, job.keep_seconds)
+                job.status = "done"
+            except Exception as exc:
+                error = translate(exc)
+                job.status, job.error = "failed", error.message
+                if job.column and error.code not in ("table_not_found", "column_not_found"):
+                    self._failures[job.table, job.column] = error.message
+                log.warning(
+                    "%s of '%s' %s failed: %s", job.kind, job.table, job.column or "", error
+                )
+            finally:
+                job.finished_at = _now()
+                metrics.JOB_SECONDS.labels(job.kind, job.status).observe(
+                    time.perf_counter() - start
+                )
+                self._queue.task_done()
+            if job.status == "done" and self.settings.prewarm:
+                await self._prewarm(job.table)
+
+    async def _build(self, table: str, column: str) -> None:
+        async def run(handle: AsyncTable) -> None:
+            schema = await handle.schema()
+            if column not in schema.names:
+                raise column_not_found(table, column)
+            meta = await self.store.meta(table)
+            request = meta.indexes.get(column)
+            if request is None or request.type == "none":
+                return  # removed while the job was waiting
+            rows = await handle.count_rows(f"{quote(column)} IS NOT NULL")
+            options: dict[str, Any] = dict(request.params)
+            if request.type in VECTOR_INDEXES:
+                if rows == 0:
+                    return
+                options["distance_type"] = meta.metrics.get(column, DEFAULT_METRIC)
+            log.info("building %s on '%s.%s', %d rows", request.type, table, column, rows)
+            config = _CONFIGS[request.type](**options)
+            name = f"{column}_{request.type}"
+            await handle.create_index(column, config=config, replace=True, name=name)
+            # Lance keeps an index of another type beside the new one.
+            for index in await handle.list_indices():
+                if index.columns == [column] and index.name != name:
+                    await handle.drop_index(index.name)
+
+            def trained(meta: TableMeta) -> TableMeta:
+                current = meta.indexes.get(column)
+                # Another request may have arrived meanwhile; its own job will follow.
+                if current and (current.type, current.params) == (request.type, request.params):
+                    current.trained_rows = rows
+                return meta
+
+            await self.store.update_meta(table, trained)
+
+        await self.store.mutate(table, run)
+
+    async def _optimize(self, table: str, keep_seconds: float | None) -> dict[str, int]:
+        asked = dt.timedelta(seconds=keep_seconds) if keep_seconds else None
+        commits = self._commits[table]
+        stats = await self.store.mutate(
+            table, lambda t: t.optimize(cleanup_older_than=asked or self.store.retention(table))
+        )
+        self._commits[table] -= commits
+        return {
+            "files_merged": stats.compaction.fragments_removed,
+            "versions_deleted": stats.prune.old_versions_removed,
+            "bytes_freed": stats.prune.bytes_removed,
+        }
+
+    async def _states(self, table: str) -> list[ColumnState]:
+        handle = await self.store.table(table)
+        meta = await self.store.meta(table)
+        built = await self._built(handle)
+        states = []
+        for field in await handle.schema():
+            vector = is_vector(field.type)
+            request = meta.indexes.get(field.name)
+            type_, unindexed = built.get(field.name, (None, 0))
+            if not (vector or request or type_):
+                continue
+            rows = 0
+            if vector and not (request and request.type == "none"):
+                rows = await handle.count_rows(f"{quote(field.name)} IS NOT NULL")
+            states.append(ColumnState(field.name, vector, rows, request, type_, unindexed))
+        return states
+
+    async def _built(self, handle: AsyncTable) -> dict[str, tuple[str, int]]:
+        """Type and number of uncovered rows of the indexes Lance has, by column."""
+        names = {name.replace("_", ""): name for name in _CONFIGS}
+        found = {}
+        for index in await handle.list_indices():
+            if len(index.columns) == 1:
+                plain = index.index_type.lower().replace("_", "")
+                found[index.columns[0]] = (names.get(plain, plain), index.num_unindexed_rows or 0)
+        return found
+
+    async def _record(self, table: str, column: str, request: IndexRequest | None) -> None:
+        def change(meta: TableMeta) -> TableMeta:
+            if request is None:
+                meta.indexes.pop(column, None)
+            else:
+                meta.indexes[column] = request
+            return meta
+
+        await self.store.update_meta(table, change)
+
+    async def _record_automatic(self, table: str, column: str) -> None:
+        """Ask for the default index, unless someone made a choice since the check."""
+
+        def change(meta: TableMeta) -> TableMeta:
+            meta.indexes.setdefault(column, IndexRequest(type=AUTOMATIC))
+            return meta
+
+        await self.store.update_meta(table, change)
+
+    async def _prewarm_all(self) -> None:
+        try:
+            for table in await self.store.names():
+                await self._prewarm(table)
+        except Exception as exc:
+            log.warning("prewarm: %s", translate(exc))
+
+    async def _prewarm(self, table: str) -> None:
+        """Load vector indexes into memory, so the next search need not wait for S3."""
+        try:
+            handle = await self.store.table(table)
+            for index in await handle.list_indices():
+                if index.index_type.lower().startswith(("ivf", "hnsw")):
+                    await handle.prewarm_index(index.name)
+        except Exception as exc:
+            log.warning("cannot prewarm '%s': %s", table, translate(exc))
+
+    def _forget(self, table: str, column: str | None) -> None:
+        for key in [k for k in self._failures if k[0] == table and column in (None, k[1])]:
+            del self._failures[key]
+        if column is None:
+            self._commits.pop(table, None)
+            self._checked.discard(table)

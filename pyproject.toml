@@ -1,0 +1,63 @@
+[project]
+name = "ascalon"
+version = "0.1.0"
+description = "HTTP API to manage, fill, index and search Lance tables on S3"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi",
+    "lancedb==0.42.1",
+    "numpy",
+    "prometheus-client",
+    "pyarrow",
+    "pydantic",
+    "pydantic-settings",
+    "uvicorn[standard]",
+]
+
+[project.scripts]
+ascalon = "ascalon.__main__:main"
+
+[dependency-groups]
+dev = [
+    "httpx",
+    "playwright>=1.66.0",
+    "pyright",
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+]
+
+[build-system]
+requires = ["uv_build"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integration", "tests/e2e", "tests/ui"]
+pythonpath = ["tests"]
+addopts = "--import-mode=importlib --strict-markers"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: needs Garage (started with Docker Compose)",
+    "e2e: drives the built image over HTTP",
+    "ui: drives the built image with a browser (last: it keeps an event loop running)",
+]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "RUF", "SIM"]
+ignore = ["ASYNC109"] # `timeout` limits the wait for a lock, not the whole call
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Query"]
+
+[tool.pyright]
+include = ["src", "tests"]
+extraPaths = ["tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "standard"
