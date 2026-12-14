@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Image](https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/louis-t/ascalon/pkgs/container/ascalon)
 
-An HTTP API and a web page to create, fill, index and search [Lance](https://lancedb.github.io/lance/)
+An HTTP API and a web page to create, fill, index and search [Lance](https://www.lancedb.com/)
 tables stored on S3. One container, and nothing to keep but a bucket: AWS S3, or an
 S3-compatible server such as [Garage](https://garagehq.deuxfleurs.fr).
 

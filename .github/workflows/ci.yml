@@ -1,10 +1,32 @@
 name: CI
 
+# Only for what the image or its tests are made of, not for the documentation.
+# GitHub ignores `paths` for tags: a release always runs.
 on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "docker/**"
+      - pyproject.toml
+      - uv.lock
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - .github/workflows/ci.yml
   pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "docker/**"
+      - pyproject.toml
+      - uv.lock
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - .github/workflows/ci.yml
 
 permissions:
   contents: read
