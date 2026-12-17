@@ -45,6 +45,7 @@ UI_HEADERS = {
     "Cache-Control": "no-cache",  # ask again each time, so an update is seen at once
 }
 PACKAGES = ("ascalon", "lancedb", "pyarrow", "fastapi")  # shown with their versions
+MALLOC = ("MALLOC_ARENA_MAX", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_")
 STORAGE_TIMEOUT = 5  # seconds; LanceDB itself retries for longer
 
 
@@ -385,8 +386,7 @@ def create_app(settings: Settings) -> FastAPI:
                 "python": platform.python_version(),
             },
             # Set by the image, to keep memory from growing with the rows written.
-            "settings": settings.public()
-            | {"MALLOC_ARENA_MAX": os.environ.get("MALLOC_ARENA_MAX")},
+            "settings": settings.public() | {name: os.environ.get(name) for name in MALLOC},
         }
 
     @app.get("/storage")

@@ -13,7 +13,10 @@ RUN useradd --system --uid 10001 ascalon
 COPY --from=build /app/.venv /app/.venv
 # Lance runs dozens of threads, and glibc gives each one its own heap, which keeps the
 # memory freed by every write: without this limit memory grows with the rows written.
-ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
+# glibc also keeps the large blocks a write or a cleaning frees, so memory stays at the
+# highest it has been. Returning them costs no measurable speed and a third of the memory.
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072
 # The commit the image is built from, shown on the Settings page and by /info. Last, so a
 # new commit rebuilds nothing.
 ARG COMMIT=unknown
