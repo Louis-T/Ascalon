@@ -125,7 +125,7 @@ async def test_vectors_are_counted_only_when_the_count_can_change_the_decision(
     rows, filled, request_, indexed, counted, seen
 ):
     table = FakeTable(rows, filled, indexed)
-    indexer = Indexer(FakeStore(table, request_), SETTINGS)
+    indexer = Indexer(FakeStore(table, request_), SETTINGS)  # pyright: ignore[reportArgumentType]
     try:
         [state] = await indexer._states("t")
     finally:

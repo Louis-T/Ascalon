@@ -22,7 +22,7 @@ def fresh():
 async def hints(caplog, indexed, seconds, now=1000.0):
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="ascalon.search"):
-        await search._hint_if_slow(FakeTable(indexed), "t", "v", seconds, now)
+        await search._hint_if_slow(FakeTable(indexed), "t", "v", seconds, now)  # pyright: ignore[reportArgumentType]
     return [r.getMessage() for r in caplog.records]
 
 
@@ -48,7 +48,7 @@ async def test_a_hint_that_cannot_be_checked_is_skipped(caplog):
             raise OSError("S3 is down")
 
     with caplog.at_level(logging.WARNING, logger="ascalon.search"):
-        await search._hint_if_slow(Broken(), "t", "v", 5, 1000)
+        await search._hint_if_slow(Broken(), "t", "v", 5, 1000)  # pyright: ignore[reportArgumentType]
     assert caplog.records == []
 
 
@@ -61,5 +61,5 @@ async def test_an_indexed_vector_is_not_checked_after_every_slow_search():
             return [SimpleNamespace(columns=["v"])]
 
     for now in (1000, 1001, 1002):
-        await search._hint_if_slow(Indexed(), "t", "v", 5, now)
+        await search._hint_if_slow(Indexed(), "t", "v", 5, now)  # pyright: ignore[reportArgumentType]
     assert len(calls) == 1
