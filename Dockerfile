@@ -11,7 +11,9 @@ RUN uv sync --frozen --no-dev --no-editable
 FROM python:3.13-slim
 RUN useradd --system --uid 10001 ascalon
 COPY --from=build /app/.venv /app/.venv
-ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
+# Lance runs dozens of threads, and glibc gives each one its own heap, which keeps the
+# memory freed by every write: without this limit memory grows with the rows written.
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
 USER ascalon
 EXPOSE 8000
 CMD ["ascalon"]
