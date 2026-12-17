@@ -159,8 +159,9 @@ curl localhost:8000/tables/artworks/scroll -H 'content-type: application/json' -
 | Metadata | `btree`, `bitmap` (few distinct values), `label_list` (lists) |
 | Vectors | `ivf_pq` (small, default), `ivf_rq`, `ivf_hnsw_sq`, `ivf_flat` (exact distances, large) |
 
-- A vector is indexed automatically from 100,000 rows. Smaller ones are scanned.
-  `DELETE .../indexes/{vector}` refuses that, even in advance.
+- A vector is indexed only when you ask, with `PUT .../indexes/{vector}`. Until
+  then a search compares every row: fine for small tables, slow for large ones.
+  A search that takes over a second this way logs a warning that says so.
 - Building runs in the background: follow it with `GET /jobs/{id}`.
 - **Writes to a table wait while one of its indexes is built.** Searches continue.
 - `ivf_pq` compresses vectors, so results are approximate. If they are not good
@@ -215,7 +216,6 @@ curl -X POST localhost:8000/tables/artworks/optimize  # clean
 | `ASCALON_WRITE_TIMEOUT` | `30` | Seconds before a waiting write answers `queued` |
 | `ASCALON_QUEUE_LIMIT` | `100000` | Rows that may wait per table; beyond, 429 |
 | `ASCALON_SHUTDOWN_TIMEOUT` | `60` | Seconds to save queued rows when stopping |
-| `ASCALON_AUTO_INDEX_ROWS` | `100000` | Rows from which a vector is indexed automatically |
 | `ASCALON_UNINDEXED_ROWS_LIMIT` | `50000` | Uncovered rows that trigger an index refresh |
 | `ASCALON_COMPACT_AFTER_COMMITS` | `100` | Commits that trigger a compaction |
 | `ASCALON_MAINTENANCE_INTERVAL` | `300` | Seconds between maintenance checks |

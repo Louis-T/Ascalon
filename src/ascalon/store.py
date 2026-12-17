@@ -20,7 +20,7 @@ import pyarrow.compute as pc
 from lancedb.db import AsyncConnection
 from lancedb.index import BTree
 from lancedb.table import AsyncTable
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from ascalon.config import Settings
 from ascalon.errors import AscalonError, is_missing
@@ -42,7 +42,7 @@ SNAPSHOTS = 16  # handles on old versions kept open, for all tables together
 
 
 class IndexRequest(BaseModel):
-    """An index someone asked for. Type "none" turns automatic indexing off.
+    """An index someone asked for.
 
     `trained_rows` is the number of rows it was built on, None until it is built.
     """
@@ -59,6 +59,12 @@ class TableMeta(BaseModel):
     key: str | None = None
     metrics: dict[str, str] = {}
     indexes: dict[str, IndexRequest] = {}
+
+    @field_validator("indexes")
+    @classmethod
+    def _forget_refusals(cls, indexes: dict[str, IndexRequest]) -> dict[str, IndexRequest]:
+        """Drop the "none" that once turned automatic indexing off: there is none left."""
+        return {column: request for column, request in indexes.items() if request.type != "none"}
 
 
 @dataclass(frozen=True)

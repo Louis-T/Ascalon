@@ -2,7 +2,9 @@
 
 import asyncio
 import base64
+import logging
 import math
+import time
 from typing import Any
 
 import numpy as np
@@ -23,6 +25,12 @@ from ascalon.schema import (
     validate_rows,
 )
 from ascalon.store import Store, TableMeta, column_not_found
+
+log = logging.getLogger(__name__)
+
+SLOW_SEARCH = 1.0  # seconds
+HINT_EVERY = 600.0  # seconds between two checks of the same vector
+_hinted: dict[tuple[str, str], float] = {}  # when each vector was last checked
 
 
 class SearchRequest(Body):
@@ -56,6 +64,7 @@ async def search(store: Store, name: str, request: SearchRequest) -> list[Row]:
     conditions = [f"({request.filter})"] if request.filter else []
 
     query = table.query()
+    vector = None
     if request.query is not None or request.key is not None:
         vector = _vector_column(name, request.vector, schema)
         metric = meta.metrics.get(vector, DEFAULT_METRIC)
@@ -77,11 +86,40 @@ async def search(store: Store, name: str, request: SearchRequest) -> list[Row]:
         columns = [*columns, "_distance"]
     if conditions:
         query = query.where(" AND ".join(conditions))
+    started = time.monotonic()
     try:
         found = await query.select(columns).limit(request.limit).offset(request.offset).to_arrow()
     except Exception as exc:
         raise (translate_filter if request.filter else translate)(exc) from exc
+    if vector is not None and not request.exact:
+        took = time.monotonic() - started
+        await _hint_if_slow(table, name, vector, took, time.monotonic())
     return [{name: plain(value) for name, value in row.items()} for row in found.to_pylist()]
+
+
+async def _hint_if_slow(table: AsyncTable, name: str, vector: str, took: float, now: float) -> None:
+    """Say, now and then, that a slow search compared every row because nobody indexed them.
+
+    Indexing a vector stays a choice: this only points at it.
+    """
+    if took < SLOW_SEARCH or now - _hinted.get((name, vector), -math.inf) < HINT_EVERY:
+        return
+    _hinted[(name, vector)] = now  # indexed or not, check again only after a while
+    try:
+        indices = await table.list_indices()
+    except Exception:
+        return  # a hint is not worth failing a search that found its rows
+    if any(index.columns == [vector] for index in indices):
+        return
+    log.warning(
+        "a search on '%s.%s' took %.1f s: the vector has no index, so it compared every row."
+        " PUT /tables/%s/indexes/%s builds one.",
+        name,
+        vector,
+        took,
+        name,
+        vector,
+    )
 
 
 async def search_batch(store: Store, name: str, requests: list[SearchRequest]) -> list[list[Row]]:

@@ -1,10 +1,13 @@
+from types import SimpleNamespace
+
+import pyarrow as pa
 import pytest
 from pydantic import ValidationError
 
 from ascalon.config import Settings
-from ascalon.indexer import ColumnState, decide, needs_cleaning
-from ascalon.schema import IndexBody
-from ascalon.store import IndexRequest
+from ascalon.indexer import ColumnState, Indexer, decide, needs_cleaning
+from ascalon.schema import IndexBody, vector_type
+from ascalon.store import IndexRequest, TableMeta
 
 SETTINGS = Settings.model_validate({"s3_uri": "s3://b", "s3_access_key": "a", "s3_secret_key": "b"})
 
@@ -24,9 +27,7 @@ def asked(type="ivf_pq", trained=None):
 @pytest.mark.parametrize(
     ("state", "expected"),
     [
-        (vector(99_999), "nothing"),
-        (vector(100_000), "build"),
-        (vector(1_000_000, asked("none")), "nothing"),
+        (vector(10_000_000), "nothing"),  # never indexed unless asked
         (vector(0, asked()), "nothing"),
         (vector(10, asked()), "build"),
         (vector(1000, asked("ivf_flat", 1000), "ivf_pq"), "build"),
@@ -74,3 +75,67 @@ def test_parameters_depend_on_the_type():
 )
 def test_needs_cleaning(rows, deleted, small_files, unindexed, expected):
     assert needs_cleaning(rows, deleted, small_files, unindexed, limit=50) is expected
+
+
+class FakeTable:
+    """`rows` rows, `filled` of them with a vector, maybe under an index. Records its counts."""
+
+    def __init__(self, rows, filled, indexed):
+        self.rows, self.filled, self.indexed = rows, filled, indexed
+        self.filters = []
+
+    async def schema(self):
+        return pa.schema([pa.field("id", pa.int64()), pa.field("v", vector_type(4))])
+
+    async def list_indices(self):
+        index = SimpleNamespace(columns=["v"], index_type="IVF_PQ", num_unindexed_rows=0)
+        return [index] if self.indexed else []
+
+    async def count_rows(self, filter=None):
+        self.filters.append(filter)
+        return self.rows if filter is None else self.filled
+
+
+class FakeStore:
+    def __init__(self, table, request=None):
+        self.handle = table
+        self.request = request
+        self.on_drop = []
+
+    async def table(self, name):
+        return self.handle
+
+    async def meta(self, name):
+        return TableMeta(name=name, indexes={"v": self.request} if self.request else {})
+
+
+@pytest.mark.parametrize(
+    ("rows", "filled", "request_", "indexed", "counted", "seen"),
+    [
+        # Not asked for: never counted, however large.
+        (1_000_000, 0, None, False, False, 1_000_000),
+        # Cannot have grown enough since training to retrain.
+        (3_999, 3_999, asked(trained=1000), True, False, 3_999),
+        (4_000, 3_000, asked(trained=1000), True, True, 3_000),
+        # Asked but never built.
+        (10, 10, asked(), False, True, 10),
+    ],
+)
+async def test_vectors_are_counted_only_when_the_count_can_change_the_decision(
+    rows, filled, request_, indexed, counted, seen
+):
+    table = FakeTable(rows, filled, indexed)
+    indexer = Indexer(FakeStore(table, request_), SETTINGS)
+    try:
+        [state] = await indexer._states("t")
+    finally:
+        await indexer.close()
+    assert state.rows == seen
+    assert ("`v` IS NOT NULL" in table.filters) == counted
+
+
+def test_a_refusal_from_automatic_indexing_is_forgotten():
+    meta = TableMeta.model_validate(
+        {"name": "t", "indexes": {"v": {"type": "none"}, "w": {"type": "ivf_pq"}}}
+    )
+    assert list(meta.indexes) == ["w"]

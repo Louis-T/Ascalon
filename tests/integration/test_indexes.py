@@ -17,9 +17,7 @@ DIM = 16
 @pytest.fixture
 def small(make_settings):
     """Limits low enough to be reached by small tables."""
-    return make_settings(
-        batch_max_wait=0, auto_index_rows=500, unindexed_rows_limit=200, maintenance_interval=3600
-    )
+    return make_settings(batch_max_wait=0, unindexed_rows_limit=200, maintenance_interval=3600)
 
 
 @pytest.fixture
@@ -113,23 +111,21 @@ async def test_bad_requests(store, indexer):
     await refused(indexer.remove("t", "id"), 422, "key_required")
     await refused(indexer.remove("t", "nope"), 404, "column_not_found")
     await refused(indexer.remove("t", "year"), 404, "index_not_found")
+    await refused(indexer.remove("t", "image"), 404, "index_not_found")
 
 
-async def test_vector_is_indexed_once_large_enough(store, batcher, indexer):
-    await create(store)
-    await batcher.submit("t", rows(499), wait=True)
-    await settle(indexer)
-    assert "image" not in await indexer.status("t")
-    await batcher.submit("t", rows(1, first=499), wait=True)
-    await settle(indexer)
-    status = (await indexer.status("t"))["image"]
-    assert (status["type"], status["state"]) == ("ivf_pq", "ready")
-
-
-async def test_removed_automatic_index_stays_removed(store, batcher, indexer):
+async def test_vector_is_not_indexed_unless_asked(store, batcher, indexer):
     await create(store)
     await batcher.submit("t", rows(600), wait=True)
     await settle(indexer)
+    assert "image" not in await indexer.status("t")
+
+
+async def test_removed_vector_index_stays_removed(store, batcher, indexer):
+    await create(store)
+    await batcher.submit("t", rows(600), wait=True)
+    await indexer.request("t", "image", IndexBody(type="ivf_pq"))
+    await indexer.wait_idle()
     await indexer.remove("t", "image")
     await batcher.submit("t", rows(10, first=600), wait=True)
     await settle(indexer)
@@ -246,8 +242,7 @@ async def test_dropped_table_is_forgotten(store, batcher, indexer):
     await indexer.request("t", "image", bad)
     await indexer.wait_idle()
     await store.drop("t")
-    await create(store)
-    assert "image" not in await indexer.status("t")
+    await create(store, indexes={"image": {"type": "ivf_pq"}})
     await batcher.submit("t", rows(500), wait=True)
     await settle(indexer)
     assert (await indexer.status("t"))["image"]["state"] == "ready"
@@ -275,36 +270,6 @@ async def test_writes_wait_for_a_build_and_searches_do_not(store, batcher, index
     finish.set()
     assert await writing == "saved"
     await indexer.wait_idle()
-
-
-async def test_automatic_index_can_be_refused_in_advance(store, batcher, indexer):
-    await create(store)
-    await indexer.remove("t", "image")
-    await refused(indexer.remove("t", "image"), 404, "index_not_found")
-    await batcher.submit("t", rows(600), wait=True)
-    await settle(indexer)
-    assert "image" not in await indexer.status("t")
-
-
-@pytest.mark.parametrize("choice", ["none", "ivf_flat"])
-async def test_choice_made_during_a_check_wins(store, batcher, indexer, monkeypatch, choice):
-    await create(store)
-    await batcher.submit("t", rows(600), wait=True)
-    original = indexer._states
-
-    async def states_then_choice(table):
-        states = await original(table)
-        if choice == "none":
-            await indexer.remove("t", "image")
-        else:
-            await indexer.request("t", "image", IndexBody(type=choice))
-        return states
-
-    monkeypatch.setattr(indexer, "_states", states_then_choice)
-    await settle(indexer)
-    assert (await store.meta("t")).indexes["image"].type == choice
-    status = await indexer.status("t")
-    assert ("image" in status) == (choice != "none")
 
 
 async def test_optimize_reports_its_result(store, batcher, indexer):

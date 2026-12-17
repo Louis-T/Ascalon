@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     queue_limit: int = Field(100_000, ge=1)
     shutdown_timeout: float = Field(60.0, gt=0)
 
-    auto_index_rows: int = Field(100_000, ge=1)
     unindexed_rows_limit: int = Field(50_000, ge=1)
     compact_after_commits: int = Field(100, ge=1)
     maintenance_interval: float = Field(300.0, gt=0)

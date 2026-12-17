@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-AUTOMATIC = "ivf_pq"
 RETRAIN_GROWTH = 4
 JOBS_KEPT = 1000
 MANY_SMALL_FILES = 20
@@ -66,11 +65,8 @@ class ColumnState:
 
 def decide(state: ColumnState, settings: Settings) -> Literal["build", "refresh", "nothing"]:
     request = state.request
-    if request and request.type == "none":
-        return "nothing"
     if request is None and state.built_type is None:
-        large = state.is_vector and state.rows >= settings.auto_index_rows
-        return "build" if large else "nothing"
+        return "nothing"  # nothing is indexed unless asked for, apart from the key
     if state.is_vector and state.rows == 0:
         return "nothing"
     if request:
@@ -155,11 +151,9 @@ class Indexer:
                 raise AscalonError(422, "key_required", "the index of the key cannot be removed")
             request = meta.indexes.get(column)
             names = [i.name for i in await handle.list_indices() if i.columns == [column]]
-            # A vector keeps a trace, or it would be indexed automatically, now or later.
-            off = IndexRequest(type="none") if is_vector(schema.field(column).type) else None
-            if not names and request == off:
+            if not names and request is None:
                 raise AscalonError(404, "index_not_found", f"column '{column}' has no index")
-            await self._record(table, column, off)
+            await self._record(table, column, None)
             for name in names:
                 await handle.drop_index(name)
             self._failures.pop((table, column), None)
@@ -213,8 +207,6 @@ class Indexer:
         found = {}
         for column in [*requests, *(built.keys() - requests.keys())]:
             request = requests.get(column)
-            if request and request.type == "none":
-                continue
             type_, unindexed = built.get(column, (None, None))
             error = self._failures.get((table, column))
             as_requested = type_ is not None and (
@@ -257,8 +249,6 @@ class Indexer:
                     continue
                 action = decide(state, self.settings)
                 if action == "build":
-                    if state.request is None:
-                        await self._record_automatic(table, state.column)
                     self._enqueue(table, "index", state.column)
                 refresh |= action == "refresh"
             if refresh:
@@ -337,7 +327,7 @@ class Indexer:
                 raise column_not_found(table, column)
             meta = await self.store.meta(table)
             request = meta.indexes.get(column)
-            if request is None or request.type == "none":
+            if request is None:
                 return  # removed while the job was waiting
             rows = await handle.count_rows(f"{quote(column)} IS NOT NULL")
             options: dict[str, Any] = dict(request.params)
@@ -390,6 +380,7 @@ class Indexer:
         handle = await self.store.table(table)
         meta = await self.store.meta(table)
         built = await self._built(handle)
+        total = await handle.count_rows()
         states = []
         for field in await handle.schema():
             vector = is_vector(field.type)
@@ -397,10 +388,16 @@ class Indexer:
             type_, unindexed = built.get(field.name, (None, 0))
             if not (vector or request or type_):
                 continue
-            rows = 0
-            if vector and not (request and request.type == "none"):
-                rows = await handle.count_rows(f"{quote(field.name)} IS NOT NULL")
-            states.append(ColumnState(field.name, vector, rows, request, type_, unindexed))
+            state = ColumnState(field.name, vector, 0, request, type_, unindexed)
+            if vector:
+                # Counting the filled rows makes Lance read the whole column, nulls rebuilt as
+                # full vectors: gigabytes for a large table, even an empty column. The table's
+                # row count costs nothing and is never smaller, so the exact one is needed
+                # only when that count alone would call for a build.
+                state.rows = total
+                if decide(state, self.settings) == "build":
+                    state.rows = await handle.count_rows(f"{quote(field.name)} IS NOT NULL")
+            states.append(state)
         return states
 
     async def _built(self, handle: AsyncTable) -> dict[str, tuple[str, int]]:
@@ -419,15 +416,6 @@ class Indexer:
                 meta.indexes.pop(column, None)
             else:
                 meta.indexes[column] = request
-            return meta
-
-        await self.store.update_meta(table, change)
-
-    async def _record_automatic(self, table: str, column: str) -> None:
-        """Ask for the default index, unless someone made a choice since the check."""
-
-        def change(meta: TableMeta) -> TableMeta:
-            meta.indexes.setdefault(column, IndexRequest(type=AUTOMATIC))
             return meta
 
         await self.store.update_meta(table, change)
