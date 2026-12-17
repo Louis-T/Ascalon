@@ -11,7 +11,7 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from lancedb.index import Bitmap, BTree, HnswSq, IvfFlat, IvfPq, IvfRq, LabelList
 from lancedb.table import AsyncTable
@@ -30,12 +30,18 @@ from ascalon.schema import (
 )
 from ascalon.store import IndexRequest, Store, TableMeta, column_not_found
 
+if TYPE_CHECKING:
+    from lancedb._lancedb import OptimizeStats
+
 log = logging.getLogger(__name__)
 
 AUTOMATIC = "ivf_pq"
 RETRAIN_GROWTH = 4
 JOBS_KEPT = 1000
 MANY_SMALL_FILES = 20
+# Files the size a cleaning makes. Larger ones are left alone, or every cleaning would
+# rewrite the whole table into them, taking longer, more memory and more space each time.
+FILE_BYTES = 512 * 2**20
 
 _CONFIGS: dict[str, Any] = {
     "btree": BTree,
@@ -362,9 +368,17 @@ class Indexer:
     async def _optimize(self, table: str, keep_seconds: float | None) -> dict[str, int]:
         asked = dt.timedelta(seconds=keep_seconds) if keep_seconds else None
         commits = self._commits[table]
-        stats = await self.store.mutate(
-            table, lambda t: t.optimize(cleanup_older_than=asked or self.store.retention(table))
-        )
+
+        async def run(handle: AsyncTable) -> "OptimizeStats":
+            # A dict, despite its type; the class it should be also takes [].
+            size = cast(dict[str, int], await handle.stats())
+            row_bytes = max(1, size["total_bytes"] // max(1, size["num_rows"]))
+            return await handle.optimize(
+                cleanup_older_than=asked or self.store.retention(table),
+                compaction_options={"target_rows_per_fragment": max(1, FILE_BYTES // row_bytes)},
+            )
+
+        stats = await self.store.mutate(table, run)
         self._commits[table] -= commits
         return {
             "files_merged": stats.compaction.fragments_removed,

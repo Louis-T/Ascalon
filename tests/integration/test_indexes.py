@@ -316,16 +316,32 @@ async def test_optimize_reports_its_result(store, batcher, indexer):
     assert job.result == {"files_merged": 5, "versions_deleted": 0, "bytes_freed": 0}
 
 
+async def test_optimize_leaves_large_files_alone(store, batcher, indexer, monkeypatch):
+    # Merging new rows into the large files would rewrite the whole table every time.
+    await create(store)
+    await batcher.submit("t", rows(100), wait=True)
+    for i in range(5):
+        await batcher.submit("t", rows(10, first=100 + i * 10), wait=True)
+    stats = await (await store.table("t")).stats()
+    row_bytes = stats["total_bytes"] // stats["num_rows"]
+    monkeypatch.setattr("ascalon.indexer.FILE_BYTES", 50 * row_bytes)  # 100 rows is large
+    job = await indexer.optimize("t")
+    await indexer.wait_idle()
+    assert job.result is not None
+    assert job.result["files_merged"] == 5
+    assert (await (await store.table("t")).count_rows()) == 150
+
+
 async def test_free_space_deletes_old_versions(store, batcher, indexer, small, monkeypatch):
     await create(store)
     await batcher.submit("t", rows(10), wait=True)
     table = await store.table("t")
     original, kept = table.optimize, []
 
-    async def optimize(*, cleanup_older_than):
+    async def optimize(*, cleanup_older_than, **options):
         kept.append(cleanup_older_than)
         # The real limit is at least a minute: too long for a test.
-        return await original(cleanup_older_than=dt.timedelta(microseconds=1000))
+        return await original(cleanup_older_than=dt.timedelta(microseconds=1000), **options)
 
     monkeypatch.setattr(table, "optimize", optimize)
     await indexer.optimize("t")
