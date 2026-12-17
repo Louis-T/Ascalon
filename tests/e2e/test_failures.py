@@ -18,7 +18,6 @@ def wait_until(condition, timeout=120):
 def building(client, table):
     """A table of 200,000 rows whose vector index has just started building."""
     client.put(f"{table}/vectors/big", json={"dim": 64})
-    client.delete(f"{table}/indexes/big").raise_for_status()  # not before all rows are there
     random = np.random.default_rng(0)
     for start in range(0, 200_000, 10_000):
         vectors = random.normal(size=(10_000, 64)).round(3).tolist()
