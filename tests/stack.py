@@ -9,7 +9,9 @@ import httpx
 
 ROOT = Path(__file__).parents[1]
 HOST = os.environ.get("TEST_HOST", "127.0.0.1")
-PORTS = {"GARAGE_PORT": "39100", "GARAGE_ADMIN_PORT": "39103", "ASCALON_PORT": "38000"}
+# Below 32768: above, Linux gives these ports to outgoing connections, and one made to
+# Garage by the tests could hold a port just as Docker publishes it.
+PORTS = {"GARAGE_PORT": "29100", "GARAGE_ADMIN_PORT": "29103", "ASCALON_PORT": "28000"}
 
 S3_ENDPOINT = f"http://{HOST}:{PORTS['GARAGE_PORT']}"
 S3_ACCESS_KEY = "GK0123456789abcdef01234567"
