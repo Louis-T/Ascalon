@@ -65,3 +65,16 @@ def test_recent_jobs(client, table, name, page):
     row = page.get_by_role("table", name="Recent jobs").get_by_role("row").filter(has_text=name)
     expect(row).to_contain_text("optimize")
     expect(row).to_contain_text("Done")
+
+
+def test_recent_jobs_show_the_peak_memory_while_they_ran(client, table, name, page):
+    now = time.time()
+    points = [
+        {"time": now - 300 + i * 5, "memory_bytes": 9e8 if i == 0 else 5e8} for i in range(200)
+    ]
+    page.route("**/stats", lambda route: route.fulfill(json={"interval": 5, "points": points}))
+    client.post(f"{table}/optimize").raise_for_status()
+    page.goto("/#/stats")
+    row = page.get_by_role("table", name="Recent jobs").get_by_role("row").filter(has_text=name)
+    expect(row).to_contain_text("Done")
+    expect(row).to_contain_text("500 MB")  # not the 900 MB from before the job

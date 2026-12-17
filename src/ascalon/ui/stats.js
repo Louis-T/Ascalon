@@ -133,7 +133,16 @@ function Values({ points }) {
   </details>`;
 }
 
-function Jobs() {
+// The most memory the process used while a job ran, from the points of the last hour.
+function peak({ started_at: from, finished_at: to }, points, interval) {
+  if (!from) return null;
+  const start = new Date(from) / 1000;
+  const end = to ? new Date(to) / 1000 + interval : Infinity; // the sample after catches a short job
+  const during = points.filter((p) => p.time >= start && p.time <= end && p.memory_bytes != null);
+  return during.length ? Math.max(...during.map((p) => p.memory_bytes)) : null;
+}
+
+function Jobs({ points, interval }) {
   const { data, error } = useLoad(() => get("jobs"), [], REFRESH);
   const jobs = data?.jobs.slice(-JOBS).reverse() ?? [];
   const took = ({ started_at: from, finished_at: to }) =>
@@ -146,7 +155,7 @@ function Jobs() {
     html`<div class="scroll">
       <table aria-label="Recent jobs">
         <thead>
-          <tr><th>Table</th><th>Job</th><th>State</th><th>Asked at</th><th class="number">Took</th><th class="number">Freed</th></tr>
+          <tr><th>Table</th><th>Job</th><th>State</th><th>Asked at</th><th class="number">Took</th><th class="number" title="Of the whole process, while the job ran">Peak memory</th><th class="number">Freed</th></tr>
         </thead>
         <tbody>
           ${jobs.map(
@@ -156,6 +165,7 @@ function Jobs() {
               <td><${JobState} job=${job} /></td>
               <td>${new Date(job.created_at).toLocaleTimeString()}</td>
               <td class="number">${took(job)}</td>
+              <td class="number">${bytes(peak(job, points, interval))}</td>
               <td class="number">${job.result ? bytes(job.result.bytes_freed) : "–"}</td>
             </tr>`,
           )}
@@ -182,6 +192,6 @@ export function Stats() {
         ${CHARTS.map((chart) => html`<${Chart} key=${chart.title} chart=${chart} points=${points} />`)}
       </div>
       <${Values} points=${points} />`}
-    <${Jobs} />
+    <${Jobs} points=${points} interval=${data?.interval ?? 5} />
   `;
 }

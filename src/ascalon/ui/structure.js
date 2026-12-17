@@ -1,7 +1,7 @@
 // Columns, vectors, indexes and the key of a table.
 
 import { del, patch, put, tablePath } from "./api.js";
-import { Confirm, ConfirmName, Dialog, ErrorBox, number, useAction, useReadOnly } from "./common.js";
+import { bytes, Confirm, ConfirmName, Dialog, ErrorBox, number, useAction, useReadOnly } from "./common.js";
 import { COLUMN_TYPES, NameInput, Options, VectorFields } from "./create.js";
 import { html, useState } from "./vendor/preact-htm.js";
 
@@ -19,8 +19,23 @@ const ABOUT = {
   ivf_pq: "The smallest one. Raise refine_factor in searches for better results.",
   ivf_hnsw_sq: "Fast and accurate, but larger, and needs more memory to build.",
   ivf_flat: "Accurate and quick to build, but as large as the vectors.",
-  ivf_rq: "Very small. The dimension must be a multiple of 8.",
+  ivf_rq: "Compact, more accurate than ivf_pq. The dimension must be a multiple of 8.",
 };
+// Bytes per row of a vector index once searches have loaded it, as measured with Lance.
+// Lance's defaults: dim / 16 sub-vectors of 8 bits, HNSW with m = 20.
+const PER_ROW = {
+  ivf_pq: (dim, params) => (params.num_sub_vectors ?? Math.max(1, dim % 16 ? dim / 8 : dim / 16)) + 8,
+  ivf_hnsw_sq: (dim, params) => dim + 8 * (params.m ?? 20) + 16,
+  ivf_flat: (dim) => dim * 6,
+  ivf_rq: (dim) => dim * 0.75,
+};
+
+/** About how much memory a vector index takes once loaded, if every row has a vector. */
+export function indexMemory(type, dim, rows, params = {}) {
+  const perRow = PER_ROW[type];
+  return perRow ? Math.round(rows * perRow(dim, params)) : null;
+}
+
 const STATES = { ready: "Ready", pending: "Pending", building: "Building", failed: "Failed" };
 
 function suitable(table, column) {
@@ -70,11 +85,15 @@ function Item({ table, name, reload }) {
   const rebuild = () => run(then(() => put(path, { type: index.type, params: index.params })));
   const params = Object.entries(index?.params ?? {}).map(([key, value]) => `${key}: ${value}`);
   const types = suitable(table, name);
+  const memory = vector && index && indexMemory(index.type, vector.dim, table.rows, index.params);
 
   return html`<tr>
     <td>${name} ${isKey && html`<span class="badge">key</span>`}</td>
     <td>${vector ? `vector of ${vector.dim}, ${vector.metric}` : table.columns[name]}</td>
-    <td>${index ? html`${index.type} <div class="muted">${params.join(", ")}</div>` : html`<span class="muted">none</span>`}</td>
+    <td>
+      ${index ? html`${index.type} <div class="muted">${params.join(", ")}</div>` : html`<span class="muted">none</span>`}
+      ${memory != null && html`<div class="muted">about ${bytes(memory)} in memory</div>`}
+    </td>
     <td>
       ${index && html`<span class=${`state ${index.state}`}>${STATES[index.state]}</span>`}
       ${index?.state === "pending" && vector && html` <span class="muted">until a build starts and the vector has rows</span>`}
@@ -91,15 +110,12 @@ function Item({ table, name, reload }) {
       ${!isKey && html`<button class="danger" onClick=${() => setDialog("drop")}>Drop</button>`}
       ${dialog === "index" &&
       html`<${IndexDialog}
-        name=${name} types=${types} index=${index} onClose=${close}
+        name=${name} types=${types} index=${index} vector=${vector} rows=${table.rows} onClose=${close}
         onBuild=${(body) => then(() => put(path, body))()}
       />`}
       ${dialog === "remove" &&
       html`<${Confirm} title=${`Remove the index of ${name}`} label="Remove" onClose=${close} onConfirm=${then(() => del(path))}>
-        <p>
-          Searches will read every row instead.
-          ${vector && " Ascalon will not index this vector by itself again."}
-        </p>
+        <p>Searches will read every row instead.</p>
       <//>`}
       ${dialog === "drop" &&
       html`<${ConfirmName}
@@ -112,9 +128,11 @@ function Item({ table, name, reload }) {
   </tr>`;
 }
 
-function IndexDialog({ name, types, index, onBuild, onClose }) {
+function IndexDialog({ name, types, index, vector, rows, onBuild, onClose }) {
   const [type, setType] = useState(types.includes(index?.type) ? index.type : types[0]);
   const [params, setParams] = useState(index?.params ?? {});
+  const given = Object.fromEntries(Object.entries(params).filter(([, v]) => v).map(([k, v]) => [k, Number(v)]));
+  const memory = vector && indexMemory(type, vector.dim, rows, given);
   const { busy, error, run } = useAction();
   const submit = (event) => {
     event.preventDefault();
@@ -142,6 +160,11 @@ function IndexDialog({ name, types, index, onBuild, onClose }) {
           />
         </label>`,
       )}
+      ${memory != null &&
+      html`<p class="muted" data-testid="memory">
+        About ${bytes(memory)} in memory once built, for ${number(rows)} rows. Building takes more
+        for a while: the Stats page shows how much.
+      </p>`}
       <p class="muted">Writes to this table wait during the build. Searches continue.</p>
       <${ErrorBox} error=${error} />
       <div class="actions">

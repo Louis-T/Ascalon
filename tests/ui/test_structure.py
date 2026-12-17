@@ -94,6 +94,8 @@ def test_index_parameters(client, table, name, page):
     page.goto(f"/#/tables/{name}/structure")
     choose_index(page, "image", "Add index", "ivf_hnsw_sq", num_partitions=1, m=8)
     expect(item(page, "image")).to_contain_text("Ready")
+    # 300 rows of (4 + 8 * m + 16) bytes.
+    expect(item(page, "image")).to_contain_text("about 25.2 KB in memory")
     index = client.get(table).json()["indexes"]["image"]
     assert (index["type"], index["params"]) == ("ivf_hnsw_sq", {"num_partitions": 1, "m": 8})
     # Changing it starts from what it is now, and a rebuild keeps its parameters.
@@ -101,6 +103,12 @@ def test_index_parameters(client, table, name, page):
     dialog = page.get_by_role("dialog")
     expect(dialog.get_by_label("Type")).to_have_value("ivf_hnsw_sq")
     expect(dialog.get_by_label("m", exact=True)).to_have_value("8")
+    memory = dialog.get_by_test_id("memory")
+    expect(memory).to_contain_text("About 25.2 KB in memory once built, for 300 rows")
+    dialog.get_by_label("m", exact=True).fill("20")
+    expect(memory).to_contain_text("About 54.0 KB")
+    dialog.get_by_label("Type").select_option("ivf_flat")  # 300 rows of 4 * 6 bytes
+    expect(memory).to_contain_text("About 7.2 KB")
     dialog.get_by_role("button", name="Cancel").click()
     with page.expect_request("**/indexes/image") as sent:
         item(page, "image").get_by_role("button", name="Rebuild").click()
@@ -122,6 +130,7 @@ def test_only_suitable_indexes_are_offered(client, table, name, page):
         item(page, column).get_by_role("button", name="Add index").click()
         dialog = page.get_by_role("dialog")
         expect(dialog.get_by_label("Type").locator("option")).to_have_text(types)
+        expect(dialog.get_by_test_id("memory")).to_have_count(1 if column == "image" else 0)
         dialog.get_by_role("button", name="Cancel").click()
     key = item(page, "id")
     expect(key).to_contain_text("btree")
