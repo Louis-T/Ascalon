@@ -24,7 +24,16 @@ def test_info(client):
         "region": "garage",
     }
     assert info["versions"]["lancedb"] == "0.42.1"
-    assert info["versions"].keys() == {"ascalon", "lancedb", "pyarrow", "fastapi", "python"}
+    assert info["versions"].keys() == {
+        "ascalon",
+        "commit",
+        "lancedb",
+        "pyarrow",
+        "fastapi",
+        "python",
+    }
+    assert info["versions"]["commit"] == "unknown"  # the test image is built without one
+    assert info["settings"]["MALLOC_ARENA_MAX"] == "2"
     assert info["settings"]["ASCALON_WRITE_TIMEOUT"] == 10
     assert info["settings"]["ASCALON_UI_READ_ONLY"] is False
 

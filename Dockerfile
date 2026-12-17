@@ -14,6 +14,10 @@ COPY --from=build /app/.venv /app/.venv
 # Lance runs dozens of threads, and glibc gives each one its own heap, which keeps the
 # memory freed by every write: without this limit memory grows with the rows written.
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
+# The commit the image is built from, shown on the Settings page and by /info. Last, so a
+# new commit rebuilds nothing.
+ARG COMMIT=unknown
+ENV ASCALON_COMMIT=$COMMIT
 USER ascalon
 EXPOSE 8000
 CMD ["ascalon"]

@@ -11,8 +11,10 @@ def test_settings(page):
     expect(storage.get_by_role("row", name="Endpoint")).to_contain_text("garage.ascalon.test:3900")
     versions = page.get_by_role("table", name="Versions")
     expect(versions.get_by_role("row", name="LanceDB")).to_contain_text("0.42.1")
+    expect(versions.get_by_role("row", name="Commit")).to_contain_text("unknown")
     settings = page.get_by_role("table", name="Server settings")
     expect(settings.get_by_role("row", name="ASCALON_WRITE_TIMEOUT")).to_contain_text("10")
+    expect(settings.get_by_role("row", name="MALLOC_ARENA_MAX")).to_contain_text("2")
 
 
 def test_default_endpoint_is_aws(page):

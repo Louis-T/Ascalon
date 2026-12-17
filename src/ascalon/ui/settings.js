@@ -4,7 +4,7 @@ import { get } from "./api.js";
 import { bytes, ErrorBox, number, plural, useLoad } from "./common.js";
 import { html, useState } from "./vendor/preact-htm.js";
 
-const NAMES = { ascalon: "Ascalon", lancedb: "LanceDB", pyarrow: "PyArrow", fastapi: "FastAPI", python: "Python" };
+const NAMES = { ascalon: "Ascalon", lancedb: "LanceDB", pyarrow: "PyArrow", fastapi: "FastAPI", commit: "Commit", python: "Python" };
 
 const Facts = ({ title, facts }) => html`
   <h2 class="section">${title}</h2>

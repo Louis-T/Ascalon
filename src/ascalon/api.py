@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import platform
 import time
 from collections import Counter
@@ -379,8 +380,13 @@ def create_app(settings: Settings) -> FastAPI:
                 "region": settings.s3_region,
             },
             "versions": {name: version(name) for name in PACKAGES}
-            | {"python": platform.python_version()},
-            "settings": settings.public(),
+            | {
+                "commit": os.environ.get("ASCALON_COMMIT", "unknown"),
+                "python": platform.python_version(),
+            },
+            # Set by the image, to keep memory from growing with the rows written.
+            "settings": settings.public()
+            | {"MALLOC_ARENA_MAX": os.environ.get("MALLOC_ARENA_MAX")},
         }
 
     @app.get("/storage")
