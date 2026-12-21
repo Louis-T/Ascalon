@@ -58,6 +58,12 @@ async def settle(indexer):
     await indexer.wait_idle()
 
 
+def files_of(indexer, monkeypatch, file_bytes):
+    """Make the indexer's cleanings aim at files of `file_bytes`."""
+    settings = indexer.settings.model_copy(update={"file_bytes": file_bytes})
+    monkeypatch.setattr(indexer, "settings", settings)
+
+
 async def refused(call, status, code):
     with pytest.raises(AscalonError) as e:
         await call
@@ -289,12 +295,75 @@ async def test_optimize_leaves_large_files_alone(store, batcher, indexer, monkey
         await batcher.submit("t", rows(10, first=100 + i * 10), wait=True)
     stats = await (await store.table("t")).stats()
     row_bytes = stats["total_bytes"] // stats["num_rows"]
-    monkeypatch.setattr("ascalon.indexer.FILE_BYTES", 50 * row_bytes)  # 100 rows is large
+    files_of(indexer, monkeypatch, 50 * row_bytes)  # 100 rows is large
     job = await indexer.optimize("t")
     await indexer.wait_idle()
     assert job.result is not None
     assert job.result["files_merged"] == 5
     assert (await (await store.table("t")).count_rows()) == 150
+
+
+async def test_merged_files_stay_when_the_average_row_size_moves(
+    store, batcher, indexer, monkeypatch
+):
+    # A target that grew by one row made every file merged before it small again.
+    await create(store)
+    for i in range(20):
+        await batcher.submit("t", rows(10, first=i * 10), wait=True)
+    stats = await (await store.table("t")).stats()
+    row_bytes = stats["total_bytes"] // stats["num_rows"]
+    files_of(indexer, monkeypatch, 40 * row_bytes)
+    first = await indexer.optimize("t")
+    await indexer.wait_idle()
+    assert first.result is not None
+    assert first.result["files_merged"] == 20
+    await batcher.submit("t", rows(10, first=200), wait=True)
+    await batcher.submit("t", rows(10, first=210), wait=True)
+    files_of(indexer, monkeypatch, 41 * row_bytes)
+    second = await indexer.optimize("t")
+    await indexer.wait_idle()
+    assert second.result is not None
+    assert second.result["files_merged"] <= 3  # the two new ones, and the rest of the last
+    assert (await (await store.table("t")).count_rows()) == 220
+
+
+async def test_a_cleaning_rewrites_a_limited_amount(store, batcher, indexer, monkeypatch):
+    await create(store)
+    for i in range(10):
+        await batcher.submit("t", rows(10, first=i * 10), wait=True)
+    stats = await (await store.table("t")).stats()
+    row_bytes = stats["total_bytes"] // stats["num_rows"]
+    files_of(indexer, monkeypatch, 40 * row_bytes)  # 32 rows a file
+    monkeypatch.setattr("ascalon.indexer.CLEANING_FILES", 45 / 40)
+    merged = []
+    for _ in range(5):
+        job = await indexer.optimize("t")
+        await indexer.wait_idle()
+        assert job.result is not None
+        merged.append(job.result["files_merged"])
+    assert 0 < max(merged) < 10
+    assert sum(merged) >= 10
+    assert merged[-1] == 0
+    assert (await (await store.table("t")).count_rows()) == 100
+
+
+async def test_a_file_over_the_limit_is_still_cleaned(store, batcher, indexer, monkeypatch):
+    # Lance does nothing at all when the first merge exceeds the limit.
+    await create(store)
+    await batcher.submit("t", rows(100), wait=True)
+    await (await store.table("t")).delete("id < 30")
+    for i in range(3):
+        await batcher.submit("t", rows(10, first=100 + i * 10), wait=True)
+    stats = await (await store.table("t")).stats()
+    row_bytes = stats["total_bytes"] // stats["num_rows"]
+    files_of(indexer, monkeypatch, 40 * row_bytes)
+    monkeypatch.setattr("ascalon.indexer.CLEANING_FILES", 20 / 40)
+    job = await indexer.optimize("t")
+    await indexer.wait_idle()
+    assert job.result is not None
+    assert job.result["files_merged"] >= 1
+    assert (await (await store.table("t")).stats())["num_deleted_rows"] == 0
+    assert (await (await store.table("t")).count_rows()) == 100
 
 
 async def test_free_space_deletes_old_versions(store, batcher, indexer, small, monkeypatch):

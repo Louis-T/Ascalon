@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from lancedb.index import Bitmap, BTree, HnswSq, IvfFlat, IvfPq, IvfRq, LabelList
-from lancedb.table import AsyncTable
+from lancedb.table import AsyncTable, CompactionOptions
 from pydantic import BaseModel, Field
 
 from ascalon import metrics
@@ -38,9 +38,9 @@ log = logging.getLogger(__name__)
 RETRAIN_GROWTH = 4
 JOBS_KEPT = 1000
 MANY_SMALL_FILES = 20
-# Files the size a cleaning makes. Larger ones are left alone, or every cleaning would
-# rewrite the whole table into them, taking longer, more memory and more space each time.
-FILE_BYTES = 512 * 2**20
+# What one cleaning reads and writes again at most, in files of ASCALON_FILE_BYTES; the
+# next one goes on. It bounds the memory a cleaning takes and how long it keeps S3 busy.
+CLEANING_FILES = 16
 # The longest wait before cleaning again a table whose cleanings fail, unless the
 # maintenance interval is longer.
 MAX_RETRY_DELAY = 3600.0
@@ -85,6 +85,18 @@ def decide(state: ColumnState, settings: Settings) -> Literal["build", "refresh"
 def needs_cleaning(rows: int, deleted: int, small_files: int, unindexed: int, limit: int) -> bool:
     """Whether an optimize is worth it: many small files, or a tenth of the rows deleted."""
     return small_files >= MANY_SMALL_FILES or deleted * 10 > rows + deleted or unindexed > limit
+
+
+def file_rows(row_bytes: int, file_bytes: int) -> int:
+    """The rows of a file a cleaning makes: `file_bytes` at most, down to a power of two.
+
+    Lance merges again every file under this count, and leaves larger ones alone, or
+    every cleaning would rewrite the whole table into them. Taken straight from the
+    average row size, the count moved with every byte of that average, and each time it
+    rose, every file merged until then was merged again: the whole table rewritten.
+    """
+    rows = max(1, file_bytes // max(1, row_bytes))
+    return 1 << (rows.bit_length() - 1)
 
 
 def retry_delay(failures: int, interval: float) -> float:
@@ -393,21 +405,36 @@ class Indexer:
         asked = dt.timedelta(seconds=keep_seconds) if keep_seconds else None
         commits = self._commits[table]
 
-        async def run(handle: AsyncTable) -> "OptimizeStats":
-            # A dict, despite its type; the class it should be also takes [].
-            size = cast(dict[str, int], await handle.stats())
-            row_bytes = max(1, size["total_bytes"] // max(1, size["num_rows"]))
-            return await handle.optimize(
-                cleanup_older_than=asked or self.store.retention(table),
-                compaction_options={"target_rows_per_fragment": max(1, FILE_BYTES // row_bytes)},
-            )
+        file_bytes = self.settings.file_bytes
 
-        stats = await self.store.mutate(table, run)
+        async def run(handle: AsyncTable) -> "list[OptimizeStats]":
+            # A dict, despite its type; the class it should be also takes [].
+            size = cast(dict[str, Any], await handle.stats())
+            row_bytes = size["total_bytes"] // max(1, size["num_rows"])
+            options: CompactionOptions = {
+                "target_rows_per_fragment": file_rows(row_bytes, file_bytes),
+                "max_source_bytes": int(CLEANING_FILES * file_bytes),
+            }
+            keep = asked or self.store.retention(table)
+            runs = [await handle.optimize(cleanup_older_than=keep, compaction_options=options)]
+            files = size["fragment_stats"]
+            if runs[0].compaction.fragments_removed == 0 and (
+                files["num_small_fragments"] > 1 or size["num_deleted_rows"]
+            ):
+                # Lance does nothing when its first merge exceeds the limit, such as a
+                # large file with deleted rows: that one is worth rewriting whole.
+                del options["max_source_bytes"]
+                runs.append(
+                    await handle.optimize(cleanup_older_than=keep, compaction_options=options)
+                )
+            return runs
+
+        runs = await self.store.mutate(table, run)
         self._commits[table] -= commits
         return {
-            "files_merged": stats.compaction.fragments_removed,
-            "versions_deleted": stats.prune.old_versions_removed,
-            "bytes_freed": stats.prune.bytes_removed,
+            "files_merged": sum(stats.compaction.fragments_removed for stats in runs),
+            "versions_deleted": sum(stats.prune.old_versions_removed for stats in runs),
+            "bytes_freed": sum(stats.prune.bytes_removed for stats in runs),
         }
 
     async def _states(self, table: str) -> list[ColumnState]:

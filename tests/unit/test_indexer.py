@@ -6,7 +6,14 @@ import pytest
 from pydantic import ValidationError
 
 from ascalon.config import Settings
-from ascalon.indexer import ColumnState, Indexer, decide, needs_cleaning, retry_delay
+from ascalon.indexer import (
+    ColumnState,
+    Indexer,
+    decide,
+    file_rows,
+    needs_cleaning,
+    retry_delay,
+)
 from ascalon.schema import IndexBody, vector_type
 from ascalon.store import IndexRequest, TableMeta
 
@@ -255,3 +262,18 @@ async def test_no_cleaning_is_queued_behind_a_running_one(clock):
         await indexer.wait_idle()
     finally:
         await indexer.close()
+
+
+@pytest.mark.parametrize(
+    ("row_bytes", "file_bytes", "expected"),
+    [
+        (4476, 128 * 2**20, 16_384),
+        (4478, 128 * 2**20, 16_384),  # the average moves, the target does not
+        (8192, 128 * 2**20, 16_384),
+        (8193, 128 * 2**20, 8_192),
+        (4478, 512 * 2**20, 65_536),
+        (2**30, 128 * 2**20, 1),  # a row larger than a file
+    ],
+)
+def test_file_rows_are_a_power_of_two(row_bytes, file_bytes, expected):
+    assert file_rows(row_bytes, file_bytes) == expected

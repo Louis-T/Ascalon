@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     unindexed_rows_limit: int = Field(50_000, ge=1)
     compact_after_commits: int = Field(100, ge=1)
     maintenance_interval: float = Field(300.0, gt=0)
+    # Files a cleaning makes, at most. Never raise it on a table that has been cleaned:
+    # every file made until then would count as small and be merged again.
+    file_bytes: int = Field(128 * 2**20, ge=2**20)
 
     # Searches in progress read old versions, so some must be kept.
     version_retention: float = Field(86_400.0, ge=60)

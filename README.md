@@ -186,6 +186,13 @@ curl -X POST localhost:8000/tables/artworks/optimize  # clean
   expires the scrolls in progress.
 - It is a job, like an index build: writes to the table wait, searches continue, and
   `GET /jobs/{id}` ends with the number of bytes freed.
+- A cleaning merges small files into files of half to all of `ASCALON_FILE_BYTES`, and
+  leaves larger ones alone. It rewrites at most 16 such files at a time, 2 GB by
+  default, so it neither keeps S3 busy nor takes much memory for long: the next one goes
+  on. Smaller files spare an S3 server that slows down on large objects, as
+  [Garage](https://garagehq.deuxfleurs.fr/documentation/reference-manual/known-issues/)
+  does. Do not raise the setting on a table already cleaned: every file made until then
+  would be merged again.
 - When an automatic cleaning fails, the next one waits twice the maintenance interval,
   then twice as long at each new failure, up to an hour. A cleaning asked for runs
   at once, and a success ends the wait.
@@ -222,6 +229,7 @@ curl -X POST localhost:8000/tables/artworks/optimize  # clean
 | `ASCALON_UNINDEXED_ROWS_LIMIT` | `50000` | Uncovered rows that trigger an index refresh |
 | `ASCALON_COMPACT_AFTER_COMMITS` | `100` | Commits that trigger a compaction |
 | `ASCALON_MAINTENANCE_INTERVAL` | `300` | Seconds between maintenance checks |
+| `ASCALON_FILE_BYTES` | 128 MiB | Largest file a cleaning makes, at least 1 MiB |
 | `ASCALON_VERSION_RETENTION` | `86400` | Seconds old versions are kept on S3 |
 | `ASCALON_INDEX_CACHE_BYTES` | 4 GiB | Memory for indexes |
 | `ASCALON_PREWARM` | `true` | Load vector indexes into memory ahead of searches |

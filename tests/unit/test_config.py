@@ -83,3 +83,10 @@ def test_failed_connection_is_a_storage_error():
     text = 'Invalid input, Failed to connect to namespace: IO { source: Generic { store: "S3", '
     e = translate(ValueError(text + "source: ConnectError (Os { code: 111 })"))
     assert (e.status, e.code) == (503, "storage_unavailable")
+
+
+def test_files_of_128_mib_unless_told_otherwise():
+    assert make().file_bytes == 128 * 2**20
+    assert make(file_bytes=512 * 2**20).file_bytes == 512 * 2**20
+    with pytest.raises(ValidationError):
+        make(file_bytes=2**20 - 1)  # below Lance's upload part and Garage's block
