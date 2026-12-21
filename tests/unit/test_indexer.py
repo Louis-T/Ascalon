@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -5,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from ascalon.config import Settings
-from ascalon.indexer import ColumnState, Indexer, decide, needs_cleaning
+from ascalon.indexer import ColumnState, Indexer, decide, needs_cleaning, retry_delay
 from ascalon.schema import IndexBody, vector_type
 from ascalon.store import IndexRequest, TableMeta
 
@@ -139,3 +140,118 @@ def test_a_refusal_from_automatic_indexing_is_forgotten():
         {"name": "t", "indexes": {"v": {"type": "none"}, "w": {"type": "ivf_pq"}}}
     )
     assert list(meta.indexes) == ["w"]
+
+
+@pytest.mark.parametrize(
+    ("failures", "expected"),
+    [(1, 600), (2, 1200), (3, 2400), (4, 3600), (10, 3600), (100, 3600)],
+)
+def test_cleaning_waits_longer_after_each_failure(failures, expected):
+    assert retry_delay(failures, interval=300) == expected
+
+
+def test_a_long_interval_is_never_shortened():
+    assert retry_delay(1, interval=7200) == 7200
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr("ascalon.indexer._clock", clock)
+    return clock
+
+
+async def cleanings(outcomes, clock):
+    """An indexer whose table always needs cleaning, and whose cleanings end as told."""
+    indexer = Indexer(FakeStore(FakeTable(0, 0, False)), SETTINGS)  # pyright: ignore[reportArgumentType]
+
+    async def no_states(table):
+        return []
+
+    async def optimize(table, keep_seconds):
+        if outcomes.pop(0) == "fail":
+            raise RuntimeError('Generic S3 error: store: "S3" timed out')
+        return {}
+
+    indexer._states = no_states  # pyright: ignore[reportAttributeAccessIssue]
+    indexer._optimize = optimize  # pyright: ignore[reportAttributeAccessIssue]
+    return indexer
+
+
+async def check(indexer, table="t"):
+    """One maintenance pass on a table that changed enough to need cleaning, then its jobs."""
+    indexer._commits[table] = SETTINGS.compact_after_commits
+    indexer._checked.discard(table)
+    await indexer.reconcile_table(table)
+    await indexer.wait_idle()
+    return [job.status for job in indexer.jobs()]
+
+
+async def test_a_failed_cleaning_is_not_tried_again_before_its_delay(clock):
+    indexer = await cleanings(["fail", "fail", "ok"], clock)
+    try:
+        assert await check(indexer) == ["failed"]
+        clock.now += 599
+        assert await check(indexer) == ["failed"]
+        clock.now += 1
+        assert await check(indexer) == ["failed", "failed"]
+        clock.now += 1199
+        assert await check(indexer) == ["failed", "failed"]
+        clock.now += 1
+        assert await check(indexer) == ["failed", "failed", "done"]
+        # A success ends the wait.
+        indexer._optimize = lambda table, keep_seconds: asyncio.sleep(0, {})  # pyright: ignore[reportAttributeAccessIssue]
+        assert await check(indexer) == ["failed", "failed", "done", "done"]
+    finally:
+        await indexer.close()
+
+
+async def test_a_table_waiting_after_a_failure_is_checked_again(clock):
+    indexer = await cleanings(["fail", "ok"], clock)
+    try:
+        await check(indexer)
+        await indexer.reconcile_table("t")
+        assert "t" not in indexer._checked
+    finally:
+        await indexer.close()
+
+
+async def test_a_cleaning_asked_for_runs_despite_the_wait(clock):
+    indexer = await cleanings(["fail", "ok"], clock)
+    try:
+        await check(indexer)
+        await indexer.optimize("t")
+        await indexer.wait_idle()
+        assert [job.status for job in indexer.jobs()] == ["failed", "done"]
+    finally:
+        await indexer.close()
+
+
+async def test_no_cleaning_is_queued_behind_a_running_one(clock):
+    indexer = await cleanings(["ok"], clock)
+    release = asyncio.Event()
+
+    async def slow(table, keep_seconds):
+        await release.wait()
+        return {}
+
+    indexer._optimize = slow  # pyright: ignore[reportAttributeAccessIssue]
+    try:
+        indexer._commits["t"] = SETTINGS.compact_after_commits
+        await indexer.reconcile_table("t")
+        await asyncio.sleep(0)  # the worker starts it
+        indexer._checked.discard("t")
+        await indexer.reconcile_table("t")
+        assert [job.status for job in indexer.jobs()] == ["running"]
+        release.set()
+        await indexer.wait_idle()
+    finally:
+        await indexer.close()

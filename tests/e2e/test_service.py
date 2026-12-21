@@ -35,6 +35,7 @@ def test_info(client):
     assert info["versions"]["commit"] == "unknown"  # the test image is built without one
     assert info["settings"]["MALLOC_ARENA_MAX"] == "2"
     assert info["settings"]["MALLOC_MMAP_THRESHOLD_"] == "1048576"
+    assert info["settings"]["LANCE_IO_THREADS"] is None
     assert info["settings"]["ASCALON_WRITE_TIMEOUT"] == 10
     assert info["settings"]["ASCALON_UI_READ_ONLY"] is False
 

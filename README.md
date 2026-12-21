@@ -186,6 +186,9 @@ curl -X POST localhost:8000/tables/artworks/optimize  # clean
   expires the scrolls in progress.
 - It is a job, like an index build: writes to the table wait, searches continue, and
   `GET /jobs/{id}` ends with the number of bytes freed.
+- When an automatic cleaning fails, the next one waits twice the maintenance interval,
+  then twice as long at each new failure, up to an hour. A cleaning asked for runs
+  at once, and a success ends the wait.
 
 ## Running notes
 
@@ -223,6 +226,11 @@ curl -X POST localhost:8000/tables/artworks/optimize  # clean
 | `ASCALON_INDEX_CACHE_BYTES` | 4 GiB | Memory for indexes |
 | `ASCALON_PREWARM` | `true` | Load vector indexes into memory ahead of searches |
 | `ASCALON_UI_READ_ONLY` | `false` | Hide what changes something from the web page |
+
+LanceDB reads up to 64 parts of a file from S3 at once, and gives each 30 seconds. On a
+slow S3 server, such as Garage on spinning disks, a cleaning or an index build then
+fails with `Failed to download range ... TimedOut` in the logs: set `LANCE_IO_THREADS`
+lower, 8 for instance, so each part gets more of the bandwidth. `/info` shows its value.
 
 Metrics for Prometheus are at `/metrics`, with LanceDB's own (`lance_...`) for S3
 requests and caches. Watch `ascalon_rows_lost_total`: it counts rows given up after S3

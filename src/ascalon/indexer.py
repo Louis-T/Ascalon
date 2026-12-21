@@ -41,6 +41,10 @@ MANY_SMALL_FILES = 20
 # Files the size a cleaning makes. Larger ones are left alone, or every cleaning would
 # rewrite the whole table into them, taking longer, more memory and more space each time.
 FILE_BYTES = 512 * 2**20
+# The longest wait before cleaning again a table whose cleanings fail, unless the
+# maintenance interval is longer.
+MAX_RETRY_DELAY = 3600.0
+_clock = time.monotonic
 
 _CONFIGS: dict[str, Any] = {
     "btree": BTree,
@@ -83,6 +87,14 @@ def needs_cleaning(rows: int, deleted: int, small_files: int, unindexed: int, li
     return small_files >= MANY_SMALL_FILES or deleted * 10 > rows + deleted or unindexed > limit
 
 
+def retry_delay(failures: int, interval: float) -> float:
+    """How long to wait before cleaning again after `failures` failed cleanings in a row.
+
+    It doubles each time, so a slow S3 is not kept busy by cleanings bound to fail.
+    """
+    return max(interval, min(interval * 2.0 ** min(failures, 32), MAX_RETRY_DELAY))
+
+
 def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
@@ -110,6 +122,8 @@ class Indexer:
         self._failures: dict[tuple[str, str], str] = {}
         self._commits: Counter[str] = Counter()
         self._checked: set[str] = set()  # tables without changes since their last check
+        # Tables whose last cleanings failed: how many in a row, and when to try again.
+        self._cleaning_failures: dict[str, tuple[int, float]] = {}
         self._tasks = [asyncio.create_task(self._work())]
         store.on_drop.append(self._forget)
 
@@ -251,11 +265,29 @@ class Indexer:
                 if action == "build":
                     self._enqueue(table, "index", state.column)
                 refresh |= action == "refresh"
-            if refresh:
+            if refresh and self._cleaning_waits(table):
+                self._checked.discard(table)  # to try again at a later pass
+            elif refresh:
                 self._enqueue(table, "optimize", None)
         except BaseException:
             self._checked.discard(table)
             raise
+
+    def _cleaning_waits(self, table: str) -> bool:
+        """Whether a cleaning of the table runs already, or failed too recently."""
+        if any((job.table, job.kind) == (table, "optimize") for job in self._active()):
+            return True
+        _, until = self._cleaning_failures.get(table, (0, 0.0))
+        return _clock() < until
+
+    def _cleaned(self, job: Job) -> None:
+        if job.status == "done":
+            self._cleaning_failures.pop(job.table, None)
+            return
+        failures = self._cleaning_failures.get(job.table, (0, 0.0))[0] + 1
+        delay = retry_delay(failures, self.settings.maintenance_interval)
+        self._cleaning_failures[job.table] = (failures, _clock() + delay)
+        log.warning("next automatic cleaning of '%s' in %d s at the earliest", job.table, delay)
 
     async def _maintain(self) -> None:
         if self.settings.prewarm:
@@ -316,6 +348,8 @@ class Indexer:
                 metrics.JOB_SECONDS.labels(job.kind, job.status).observe(
                     time.perf_counter() - start
                 )
+                if job.kind == "optimize" and job.status in ("done", "failed"):
+                    self._cleaned(job)
                 self._queue.task_done()
             if job.status == "done" and self.settings.prewarm:
                 await self._prewarm(job.table)
@@ -443,3 +477,4 @@ class Indexer:
         if column is None:
             self._commits.pop(table, None)
             self._checked.discard(table)
+            self._cleaning_failures.pop(table, None)
