@@ -9,6 +9,7 @@ from ascalon.config import Settings
 from ascalon.indexer import (
     ColumnState,
     Indexer,
+    count_small_files,
     decide,
     file_rows,
     needs_cleaning,
@@ -277,3 +278,26 @@ async def test_no_cleaning_is_queued_behind_a_running_one(clock):
 )
 def test_file_rows_are_a_power_of_two(row_bytes, file_bytes, expected):
     assert file_rows(row_bytes, file_bytes) == expected
+
+
+def addresses(*files):
+    """Row addresses of files numbered 0, 1, ... holding the given numbers of rows."""
+    return [(number << 32) + row for number, rows in enumerate(files) for row in range(rows)]
+
+
+@pytest.mark.parametrize(
+    ("files", "target", "expected"),
+    [
+        ((), 32, 0),
+        ((32, 32, 31), 32, 1),
+        ((5, 40, 0, 3), 32, 2),  # a file with every row deleted has no address left
+        ((100_000,), 16_384, 0),
+    ],
+)
+def test_small_files_are_counted_against_the_target(files, target, expected):
+    rows = addresses(*files)
+    halves = [
+        pa.array(rows[: len(rows) // 2], pa.uint64()),
+        pa.array(rows[len(rows) // 2 :], pa.uint64()),
+    ]
+    assert count_small_files(halves, target) == expected

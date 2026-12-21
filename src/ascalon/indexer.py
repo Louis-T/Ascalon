@@ -10,9 +10,12 @@ import logging
 import time
 import uuid
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import numpy as np
+import pyarrow as pa
 from lancedb.index import Bitmap, BTree, HnswSq, IvfFlat, IvfPq, IvfRq, LabelList
 from lancedb.table import AsyncTable, CompactionOptions
 from pydantic import BaseModel, Field
@@ -41,6 +44,9 @@ MANY_SMALL_FILES = 20
 # What one cleaning reads and writes again at most, in files of ASCALON_FILE_BYTES; the
 # next one goes on. It bounds the memory a cleaning takes and how long it keeps S3 busy.
 CLEANING_FILES = 16
+# How long a count of small files is kept: it reads the address of every row. Meanwhile,
+# each new file, made by a write, counts as small.
+SMALL_FILES_KEPT = 60.0
 # The longest wait before cleaning again a table whose cleanings fail, unless the
 # maintenance interval is longer.
 MAX_RETRY_DELAY = 3600.0
@@ -99,6 +105,18 @@ def file_rows(row_bytes: int, file_bytes: int) -> int:
     return 1 << (rows.bit_length() - 1)
 
 
+def count_small_files(batches: Iterable[pa.Array], target: int) -> int:
+    """The files holding fewer than `target` rows, from the addresses of their rows.
+
+    The upper 32 bits of an address are the number of its file.
+    """
+    rows: Counter[int] = Counter()
+    for batch in batches:
+        files, counts = np.unique(batch.to_numpy() >> np.uint64(32), return_counts=True)
+        rows.update(dict(zip(files.tolist(), counts.tolist(), strict=True)))
+    return sum(count < target for count in rows.values())
+
+
 def retry_delay(failures: int, interval: float) -> float:
     """How long to wait before cleaning again after `failures` failed cleanings in a row.
 
@@ -136,6 +154,8 @@ class Indexer:
         self._checked: set[str] = set()  # tables without changes since their last check
         # Tables whose last cleanings failed: how many in a row, and when to try again.
         self._cleaning_failures: dict[str, tuple[int, float]] = {}
+        # When the small files of each table were counted, its files then, and the count.
+        self._small_files: dict[str, tuple[float, int, int]] = {}
         self._tasks = [asyncio.create_task(self._work())]
         store.on_drop.append(self._forget)
 
@@ -205,7 +225,10 @@ class Indexer:
         # LanceDB declares a class here but returns a dictionary.
         stats = cast(dict[str, Any], await handle.stats())
         files = stats["fragment_stats"]
-        small, deleted = files["num_small_fragments"], stats["num_deleted_rows"] or 0
+        small, deleted = (
+            await self._count_small_files(table, handle, stats),
+            stats["num_deleted_rows"] or 0,
+        )
         unindexed = sum(index.num_unindexed_rows or 0 for index in await handle.list_indices())
         limit = self.settings.unindexed_rows_limit
         return {
@@ -216,6 +239,29 @@ class Indexer:
             "unindexed_rows": unindexed,
             "needs_cleaning": needs_cleaning(stats["num_rows"], deleted, small, unindexed, limit),
         }
+
+    async def _count_small_files(
+        self, table: str, handle: AsyncTable, stats: dict[str, Any]
+    ) -> int:
+        """The files a cleaning would merge, by their rows.
+
+        Lance's own count calls small any file under 100,000 rows, so every file a
+        cleaning makes. The addresses come from the table's metadata, without reading
+        its data.
+        """
+        files = stats["fragment_stats"]["num_fragments"]
+        if kept := self._small_files.get(table):
+            counted, files_then, small = kept
+            # Fewer files than when counted: a cleaning merged some.
+            if _clock() - counted < SMALL_FILES_KEPT and files >= files_then:
+                return small + files - files_then
+        target = file_rows(
+            stats["total_bytes"] // max(1, stats["num_rows"]), self.settings.file_bytes
+        )
+        reader = await handle.query().select(["_rowaddr"]).to_batches()
+        small = count_small_files([batch["_rowaddr"] async for batch in reader], target)
+        self._small_files[table] = (_clock(), files, small)
+        return small
 
     def jobs(self) -> list[Job]:
         return list(self._jobs.values())
@@ -293,6 +339,7 @@ class Indexer:
         return _clock() < until
 
     def _cleaned(self, job: Job) -> None:
+        self._small_files.pop(job.table, None)
         if job.status == "done":
             self._cleaning_failures.pop(job.table, None)
             return
@@ -505,3 +552,4 @@ class Indexer:
             self._commits.pop(table, None)
             self._checked.discard(table)
             self._cleaning_failures.pop(table, None)
+            self._small_files.pop(table, None)

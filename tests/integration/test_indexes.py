@@ -396,6 +396,30 @@ async def test_jobs_with_other_retention_are_kept_apart(store, indexer):
     assert (await indexer.optimize("t", keep_seconds=60)).id == short.id
 
 
+async def test_files_of_the_target_size_are_not_small(store, batcher, indexer, monkeypatch):
+    # Lance calls small any file under 100,000 rows, whatever a cleaning aims at.
+    clock = [0.0]
+    monkeypatch.setattr("ascalon.indexer._clock", lambda: clock[0])
+    monkeypatch.setattr("ascalon.indexer.file_rows", lambda row_bytes, file_bytes: 32)
+    await create(store)
+    for i in range(10):
+        await batcher.submit("t", rows(10, first=i * 10), wait=True)
+    assert (await indexer.maintenance("t"))["small_files"] == 10
+    await indexer.optimize("t")
+    await indexer.wait_idle()
+    report = await indexer.maintenance("t")  # counted again after a cleaning
+    lance = (await (await store.table("t")).stats())["fragment_stats"]["num_small_fragments"]
+    assert (report["small_files"], lance) == (0, report["files"])
+    # Counting reads every row address: once a minute at most. Meanwhile each new file,
+    # made by a write, counts as small.
+    await batcher.submit("t", rows(10, first=100), wait=True)
+    assert (await indexer.maintenance("t"))["small_files"] == 1
+    await batcher.submit("t", rows(40, first=110), wait=True)
+    assert (await indexer.maintenance("t"))["small_files"] == 2
+    clock[0] += 60
+    assert (await indexer.maintenance("t"))["small_files"] == 1  # 40 rows is not small
+
+
 async def test_maintenance_report(store, batcher, indexer):
     await create(store)
     await batcher.submit("t", rows(100), wait=True)
